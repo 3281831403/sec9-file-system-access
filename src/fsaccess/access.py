@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from urllib.parse import quote, unquote
 
-_ORIGIN = re.compile(r"^https?://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?\Z")
+_ORIGIN = re.compile(r"^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?\Z")
 _PATH = re.compile(r"^/[^\x00-\x1f\x7f]{0,127}\Z")
 _MODES = ("read", "readwrite")
 _KINDS = ("file", "directory")
@@ -29,7 +29,7 @@ def _check_origin(origin):
 def _check_path(path):
     if not isinstance(path, str) or _PATH.match(path) is None:
         raise ValueError("invalid path")
-    if path.endswith("/"):
+    if path.endswith("/") or ".." in path.split("/"):
         raise ValueError("invalid path")
     return path
 
@@ -63,17 +63,26 @@ def query_permission(handle, mode):
     granted = handle.get("mode")
     if granted not in _MODES:
         raise ValueError("invalid handle")
+    # A readwrite grant covers read; read never covers readwrite.
     if mode == "read":
-        return "granted" if granted == mode else "prompt"
+        return "granted"
     return "granted" if granted == "readwrite" else "prompt"
 
 
 def request_permission(handle, mode, activation):
-    """Move a handle from prompt to granted, but only on user activation."""
+    """Move a handle from prompt to granted, but only on user activation.
+
+    A denial is irreversible: a denied handle can never be requested again.
+    Read never downgrades a readwrite grant; readwrite covers read.
+    """
     if not isinstance(handle, dict) or handle.get("state") not in _STATES:
         raise ValueError("invalid handle")
     if mode not in _MODES:
         raise ValueError("invalid mode")
+    if handle["state"] == "denied":
+        raise ValueError("permission denied")
+    if activation is not True:
+        raise ValueError("user activation required")
     granted = handle.get("mode")
     updated = dict(handle)
     if granted == "readwrite" or mode == "readwrite":
@@ -88,15 +97,22 @@ def open_session(workspace, handle, mode):
     """Stage two and three: check the permission, then take the file lock."""
     if not isinstance(workspace, dict) or workspace.get("origin") is None:
         raise ValueError("invalid workspace")
-    if not isinstance(handle, dict):
+    if not isinstance(handle, dict) or handle.get("origin") is None:
         raise ValueError("invalid handle")
-    if handle.get("kind") != "file":
-        raise ValueError("invalid kind")
     if mode not in _MODES:
         raise ValueError("invalid mode")
+    # A handle is only valid inside the workspace of its own origin.
+    if handle.get("origin") != workspace["origin"]:
+        raise ValueError("origin mismatch")
+    # Directory handles cannot open file sessions.
+    if handle.get("kind") != "file":
+        raise ValueError("invalid kind")
     if query_permission(handle, mode) != "granted":
         raise ValueError("permission not granted")
     path = _check_path(handle["path"])
+    # One path allows at most one write session at a time; readers take no lock.
+    if mode == "readwrite" and path in workspace.get("locks", {}):
+        raise ValueError("file is locked")
     token = "s%d" % workspace["next"]
     updated = dict(workspace)
     updated["sessions"] = dict(workspace["sessions"])
@@ -131,7 +147,12 @@ def write_chunk(workspace, token, offset, data):
     data = bytes(data)
     if not (1 <= len(data) <= _MAX_CHUNK):
         raise ValueError("invalid chunk")
-    if session["position"] + len(data) > _MAX_FILE:
+    # The offset must match the current stream position exactly; a stale
+    # cursor is rejected instead of silently appending to the end.
+    if offset != session["position"]:
+        raise ValueError("offset mismatch")
+    existing = len(workspace["files"].get(session["path"], b""))
+    if existing + len(session["buffer"]) + len(data) > _MAX_FILE:
         raise ValueError("file too large")
     updated = dict(workspace)
     updated["sessions"] = dict(workspace["sessions"])
@@ -146,6 +167,9 @@ def close_session(workspace, token, commit):
     if not isinstance(workspace, dict) or token not in workspace.get("sessions", {}):
         raise ValueError("invalid session")
     session = workspace["sessions"][token]
+    # A finished session can never be finished or written to again.
+    if session["state"] != "open":
+        raise ValueError("closed session")
     updated = dict(workspace)
     updated["sessions"] = dict(workspace["sessions"])
     updated["locks"] = dict(workspace["locks"])
@@ -172,8 +196,7 @@ def encode_handle(handle):
     state = handle.get("state")
     if _ORIGIN.match(origin or "") is None:
         raise ValueError("invalid handle")
-    if _PATH.match(path or "") is None or ".." in path.split("/"):
-        raise ValueError("invalid handle")
+    _check_path(path or "")
     if kind not in _KINDS or state not in _STATES:
         raise ValueError("invalid handle")
     if state == "granted":
@@ -183,7 +206,7 @@ def encode_handle(handle):
         raise ValueError("invalid handle")
     return "fsh1 %s %s %s %s %s" % (
         origin,
-        path,
+        quote(path),
         kind,
         mode or "-",
         state,
